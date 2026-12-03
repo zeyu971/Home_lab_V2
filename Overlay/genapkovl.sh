@@ -9,16 +9,30 @@ HOSTNAME="$1"
 GIT_REPO="https://github.com/zeyu971/Home_lab_V2.git"
 GIT_BRANCH="main"
 COMPOSE_SUBDIR="Docker"
-RELEASE_REPO="v3.24"
+RELEASE_REPO="v3.24"   # même branche que l'image Alpine utilisée
 
-# Support de boot : /media/cdrom (ISO x86_64) ou /media/mmcblk0p1 (Raspberry Pi)
-BOOT_MEDIA="/media/cdrom"
+# Support de boot : /media/mmcblk0p1 (Raspberry Pi) ou /media/cdrom (ISO x86_64)
+BOOT_MEDIA="${BOOT_MEDIA:-/media/mmcblk0p1}"
 
-# Partition persistante pour Docker (laisser vide pour tout garder en RAM)
-DOCKER_DEV="/dev/sda2"
+# Disque persistant pour Docker, par label (mkfs.ext4 -L docker /dev/sdX2)
+# Laisser vide pour tout garder en RAM
+DOCKER_LABEL="docker"
+
+# Où conserver les clés SSH de l'hôte (doit survivre au reboot)
+# Sur Pi : la carte SD. Sur ISO x86 (lecture seule) : mettre un chemin sur un disque persistant.
+# Laisser vide pour régénérer les clés à chaque boot.
+HOSTKEYS_DIR="${HOSTKEYS_DIR-$BOOT_MEDIA/ssh-hostkeys}"
 
 # Clé publique SSH pour root (laisser vide pour ne pas l'ajouter)
 SSH_KEY="ssh-ed25519 AAAA... ton@pc"
+
+# Politique de mise à jour des images : missing (versions épinglées dans les compose) ou always
+PULL_POLICY="missing"
+
+# Racine du dépôt (à exporter quand le script est lancé par mkimage)
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
+[ -f "$REPO_DIR/requirements.txt" ] || {
+	echo "requirements.txt introuvable dans $REPO_DIR (exporte REPO_DIR)"; exit 1; }
 
 # ---------------------------------------------------------------
 cleanup() { rm -rf "$tmp"; }
@@ -62,21 +76,14 @@ iface eth0 inet dhcp
 EOF
 
 # ---------------------------------------------------------------
-# Paquets installés automatiquement au boot
+# Paquets : base indispensable + requirements.txt du dépôt
 # ---------------------------------------------------------------
 mkdir -p "$tmp"/etc/apk
-makefile root:root 0644 "$tmp"/etc/apk/world <<EOF
-alpine-base
-kbd-bkeymaps
-openssh
-chrony
-nano
-htop
-curl
-git
-docker
-docker-cli-compose
-EOF
+{
+	printf '%s\n' alpine-base kbd-bkeymaps openssh chrony curl git docker docker-cli-compose
+	tr -s ' \t' '\n\n' < "$REPO_DIR/requirements.txt"
+} | grep -v '^$' | sort -u > "$tmp"/etc/apk/world
+chmod 0644 "$tmp"/etc/apk/world
 
 makefile root:root 0644 "$tmp"/etc/apk/repositories <<EOF
 $BOOT_MEDIA/apks
@@ -93,12 +100,12 @@ KEYMAP=/usr/share/bkeymaps/fr/fr-azerty.bmap.gz
 EOF
 
 # ---------------------------------------------------------------
-# Stockage persistant pour Docker
+# Stockage persistant pour Docker (nofail : le boot continue sans le disque)
 # ---------------------------------------------------------------
-if [ -n "$DOCKER_DEV" ]; then
+if [ -n "$DOCKER_LABEL" ]; then
 	mkdir -p "$tmp"/var/lib/docker
 	makefile root:root 0644 "$tmp"/etc/fstab <<EOF
-$DOCKER_DEV	/var/lib/docker	ext4	defaults,noatime	0 2
+LABEL=$DOCKER_LABEL	/var/lib/docker	ext4	defaults,noatime,nofail	0 2
 EOF
 fi
 
@@ -114,6 +121,43 @@ EOF
 fi
 
 # ---------------------------------------------------------------
+# Clés SSH de l'hôte : restaurées avant sshd, créées et sauvegardées au 1er boot
+# ---------------------------------------------------------------
+mkdir -p "$tmp"/etc/init.d
+if [ -n "$HOSTKEYS_DIR" ]; then
+	makefile root:root 0644 "$tmp"/etc/conf.d/ssh-hostkeys <<EOF
+HOSTKEYS_DIR="$HOSTKEYS_DIR"
+BOOT_MEDIA="$BOOT_MEDIA"
+EOF
+
+	makefile root:root 0755 "$tmp"/etc/init.d/ssh-hostkeys <<'EOF'
+#!/sbin/openrc-run
+description="Restaure les clés SSH de l'hôte depuis un stockage persistant"
+
+depend() {
+	need localmount
+	before sshd
+}
+
+start() {
+	ebegin "Clés SSH de l'hôte"
+	if ls "$HOSTKEYS_DIR"/ssh_host_*_key >/dev/null 2>&1; then
+		cp "$HOSTKEYS_DIR"/ssh_host_* /etc/ssh/
+	else
+		ssh-keygen -A
+		# Le support de boot est en lecture seule : on le passe en écriture le temps de la copie
+		mount -o remount,rw "$BOOT_MEDIA" 2>/dev/null || true
+		mkdir -p "$HOSTKEYS_DIR" && cp /etc/ssh/ssh_host_* "$HOSTKEYS_DIR"/
+		mount -o remount,ro "$BOOT_MEDIA" 2>/dev/null || true
+	fi
+	chmod 600 /etc/ssh/ssh_host_*_key
+	chmod 644 /etc/ssh/ssh_host_*_key.pub
+	eend 0
+}
+EOF
+fi
+
+# ---------------------------------------------------------------
 # Configuration git + compose
 # ---------------------------------------------------------------
 makefile root:root 0644 "$tmp"/etc/conf.d/git-compose <<EOF
@@ -121,21 +165,28 @@ GIT_REPO="$GIT_REPO"
 GIT_BRANCH="$GIT_BRANCH"
 GIT_DIR="/var/lib/homelab"
 COMPOSE_SUBDIR="$COMPOSE_SUBDIR"
+PULL_POLICY="$PULL_POLICY"
 EOF
 
 # ---------------------------------------------------------------
-# Script : clone/pull du dépôt puis lancement des compose
+# Script : clone/pull du dépôt, lance les stacks, supprime celles retirées
 # Usage : git-compose-sync [--force]
 # ---------------------------------------------------------------
 mkdir -p "$tmp"/usr/local/bin
 makefile root:root 0755 "$tmp"/usr/local/bin/git-compose-sync <<'EOF'
 #!/bin/sh
 . /etc/conf.d/git-compose
-exec >>/var/log/git-compose.log 2>&1
+LOG=/var/log/git-compose.log
 
 # Empêche deux exécutions simultanées (boot + cron)
 exec 9>/run/git-compose.lock
-flock -n 9 || { echo "déjà en cours"; exit 0; }
+flock -n 9 || exit 0
+
+# Limite la taille du log (il vit en RAM)
+if [ -f "$LOG" ]; then
+  tail -n 1000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+fi
+exec >>"$LOG" 2>&1
 
 echo "=== $(date '+%F %T') ==="
 CHANGED=0
@@ -166,17 +217,34 @@ for i in $(seq 1 30); do
   sleep 2
 done
 
-# Lance chaque fichier compose trouvé dans le dossier (et ses sous-dossiers directs)
+# Lance chaque stack trouvée et note son nom
+EXPECTED=/run/git-compose.expected
+: > "$EXPECTED"
+
 find "$GIT_DIR/$COMPOSE_SUBDIR" -maxdepth 2 \
   \( -name 'compose.yml' -o -name 'compose.yaml' \
      -o -name 'docker-compose.yml' -o -name 'docker-compose.yaml' \) |
 while read -r f; do
   dir=$(dirname "$f")
   project=$(basename "$dir" | tr '[:upper:]' '[:lower:]')
+  echo "$project" >> "$EXPECTED"
   echo "--> $project ($f)"
   docker compose -p "$project" -f "$f" --project-directory "$dir" \
-    up -d --pull missing --remove-orphans
+    up -d --pull "$PULL_POLICY" --remove-orphans
 done
+
+# Supprime les stacks qui ne sont plus dans le dépôt
+# (garde-fou : si aucune stack n'a été trouvée, on ne supprime rien)
+if [ -s "$EXPECTED" ]; then
+  docker ps -a --filter label=com.docker.compose.project \
+    --format '{{.Label "com.docker.compose.project"}}' | sort -u |
+  while read -r p; do
+    grep -qx "$p" "$EXPECTED" || {
+      echo "--> suppression de $p (retiré du dépôt)"
+      docker compose -p "$p" down --remove-orphans
+    }
+  done
+fi
 EOF
 
 # ---------------------------------------------------------------
@@ -212,7 +280,11 @@ rc_add mdev sysinit
 rc_add hwdrivers sysinit
 rc_add modloop sysinit
 
-rc_add hwclock boot
+# Le Pi n'a pas d'horloge matérielle
+case "$BOOT_MEDIA" in
+	/media/mmcblk*) rc_add swclock boot ;;
+	*)              rc_add hwclock boot ;;
+esac
 rc_add modules boot
 rc_add sysctl boot
 rc_add hostname boot
@@ -221,6 +293,7 @@ rc_add syslog boot
 rc_add networking boot
 rc_add loadkmap boot
 rc_add localmount boot
+[ -n "$HOSTKEYS_DIR" ] && rc_add ssh-hostkeys boot
 
 rc_add cgroups default
 rc_add chronyd default
