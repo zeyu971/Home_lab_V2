@@ -1,0 +1,36 @@
+- name: Hello World
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  
+  vars:
+    dossiers:
+      - /workspaces/Home_lab_V2/Docker
+      
+
+  tasks:
+    - name: Afficher hello world avec echo
+      ansible.builtin.command: echo "Hello World"
+      register: resultat
+
+    - name: Montrer la sortie
+      ansible.builtin.debug:
+        msg: "{{ resultat.stdout }}"
+    
+    - name: Chercher le contenue des dossiers
+      ansible.builtin.find:
+        paths: "{{ dossiers }}"
+        recurse: true
+        file_type: any
+        hidden: true
+        patterns: "*.yaml,*.yml"
+      register: resultat
+
+    - name: Afficher les éléments
+      ansible.builtin.debug:
+        msg: "{{ resultat.files | map(attribute='path') | sort | list}}"
+
+
+    - name: Afficher les test.sh
+      ansible.builtin.command: ./test.sh
+      register: resultat
