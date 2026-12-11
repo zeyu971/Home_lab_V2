@@ -5,15 +5,15 @@
   
   vars:
     dossiers:
-      - /workspaces/Home_lab_V2/Docker
+      - "{{ playbook_dir }}/../Docker"
       
 
   tasks:
-    - name: Afficher hello world avec echo
+    - name: Afficher hello world avec echo (test)
       ansible.builtin.command: echo "Hello World"
       register: resultat
 
-    - name: Montrer la sortie
+    - name: Montrer la sortie (test)
       ansible.builtin.debug:
         msg: "{{ resultat.stdout }}"
     
@@ -23,7 +23,7 @@
         recurse: true
         file_type: any
         hidden: true
-        patterns: "*.yaml,*.yml"
+        patterns: "*compose.yml,*compose.yaml"
       register: resultat
 
     - name: Afficher les éléments
@@ -31,6 +31,18 @@
         msg: "{{ resultat.files | map(attribute='path') | sort | list}}"
 
 
-    - name: Afficher les test.sh
-      ansible.builtin.command: ./test.sh
-      register: resultat
+    - name: Lancer les Docker
+      ansible.builtin.command: docker compose -f "{{ item.path }}" up -d
+      args:
+        chdir: "{{ item.path | dirname }}"
+      loop: "{{ resultat.files }}"
+      loop_control:
+        label: "{{ compose.files }}"
+      register: scripts
+
+    - name: Afficher la sortie des scripts
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines }}"
+      loop: "{{ scripts.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"

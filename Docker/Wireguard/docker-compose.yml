@@ -2,7 +2,6 @@ services:
   wg-portal:
     image: wgportal/wg-portal:v2
     container_name: wg-portal
-    ...
     cap_add:
       - NET_ADMIN
     network_mode: "service:wireguard" # So we ensure to stay on the same network as the wireguard container.
