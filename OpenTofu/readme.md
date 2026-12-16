@@ -12,3 +12,4 @@ tofu version
 tofu init      # télécharge le provider
 tofu plan      # montre ce qui va changer
 tofu apply     # applique (tapez "yes")
+tofu destroy   # supprime tout
