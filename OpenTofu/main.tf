@@ -1,12 +1,12 @@
 terraform {
   required_providers {
     docker= {
-      source = "docker"
+      source = "kreuzwerker/docker"
       version =">3.0"
     }
   }
 }
 
-provider = "docker" {}
+provider "docker" {}
 
 
