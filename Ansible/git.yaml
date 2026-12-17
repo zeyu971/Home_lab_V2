@@ -21,7 +21,7 @@
       ansible.builtin.apt:
         name:
           - docker.io
-          - docker-compose
+          
         state: present
         update_cache: true
       become: true
