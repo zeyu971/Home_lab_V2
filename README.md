@@ -1,18 +1,9 @@
-# Homelab Raspberry Pi — Infrastructure as Code
+# Home_lab_V2
 
-Configuration complète d'un Raspberry Pi, de l'OS jusqu'aux services, entièrement décrite en code et versionnée sur GitHub.
+Homelab Raspberry Pi décrit en code (Infrastructure as Code) et versionné sur GitHub.
 
-- **Ansible** : configuration du Linux (le Pi lui-même)
-- **OpenTofu** : lancement et gestion des conteneurs Docker
-
-## Répartition des rôles
-
-| Outil | Rôle | Exemples |
-|-------|------|----------|
-| **Ansible** | Préparer le Pi (la machine) | MAJ système, utilisateur, SSH, installation de Docker, swap/zram, firewall |
-| **OpenTofu** | Déclarer les conteneurs (l'état voulu) | Images, conteneurs, réseaux, volumes via le provider `kreuzwerker/docker` |
-| **Docker** | Faire tourner les services | Portainer, etc. |
-| **GitHub** | Source de vérité | Code + éventuellement CI (lint, `tofu plan`) |
+- **Ansible** prépare la machine : mise à jour du système, installation de Docker.
+- **OpenTofu** déclare ce qui tourne dessus : réseau Docker, volume et conteneur Portainer.
 
 > **Règle simple :** Ansible s'occupe de *la machine*, OpenTofu s'occupe de *ce qui tourne dessus*.
 
@@ -20,56 +11,54 @@ Configuration complète d'un Raspberry Pi, de l'OS jusqu'aux services, entièrem
 
 ```
 .
-├── Ansible/              # Configuration du Linux (playbooks, rôles, inventaire)
-├── OpenTofu/             # Déclaration des conteneurs
+├── Ansible/
+│   ├── git.yaml          # Playbook (mise à jour + Docker)
+│   ├── inventory.ini     # Machines ciblées
+│   └── readme.md
+├── OpenTofu/
 │   ├── main.tf           # Provider kreuzwerker/docker
-│   ├── networks.tf       # Réseaux Docker
-│   ├── volumes.tf        # Volumes persistants
-│   ├── variables.tf      # Variables (hôte, ports, etc.)
-│   └── <service>.tf      # Un fichier par service (portainer.tf, ...)
+│   ├── network.tf        # Réseau Docker "homelab"
+│   ├── portainer.tf      # Image, volume, conteneur Portainer, output
+│   └── readme.md
 ├── .gitignore
 └── README.md
 ```
 
+## Répartition des rôles
+
+| Outil | Rôle | Contenu actuel |
+|-------|------|----------------|
+| **Ansible** | Préparer le Pi | `apt dist-upgrade`, installation de `docker.io`, démarrage du service, ajout de l'utilisateur au groupe `docker` |
+| **OpenTofu** | Déclarer les conteneurs | Réseau `homelab`, volume `portainer_data`, conteneur Portainer CE |
+| **Docker** | Faire tourner les services | Portainer |
+| **GitHub** | Source de vérité | Tout le code ci-dessus |
+
 ## Prérequis
 
-- Un Raspberry Pi avec un accès SSH
-- Sur le poste de travail :
-  - [Ansible](https://docs.ansible.com/)
-  - [OpenTofu](https://opentofu.org/)
-  - Une clé SSH autorisée sur le Pi
+- Un Raspberry Pi sous une distribution Debian (Raspberry Pi OS, Debian, Ubuntu)
+- Un utilisateur avec les droits `sudo`
+- [Ansible](https://docs.ansible.com/) et [OpenTofu](https://opentofu.org/) installés là où tu lances les commandes
+
+Par défaut, les commandes se lancent **directement sur le Pi** (inventaire `localhost`, provider Docker via le socket local). Pour piloter le Pi depuis un autre poste, voir [Exécution à distance](#exécution-à-distance).
 
 ## Utilisation
 
-### 1. Configurer le Pi avec Ansible
+### 1. Préparer le Pi avec Ansible
 
 ```bash
 cd Ansible
-ansible-playbook -i inventory.ini playbook.yml
+ansible-playbook -i inventory.ini git.yaml -K
 ```
 
-À la fin, le Pi est à jour, sécurisé, et Docker est installé.
+`-K` demande le mot de passe `sudo`. Une fois le playbook terminé, **déconnecte-toi puis reconnecte-toi** pour que l'appartenance au groupe `docker` soit prise en compte, et vérifie :
+
+```bash
+docker ps
+```
+
+Détails dans [`Ansible/readme.md`](Ansible/readme.md).
 
 ### 2. Déployer les conteneurs avec OpenTofu
-
-Le provider Docker se connecte au démon du Pi via SSH :
-
-```hcl
-terraform {
-  required_providers {
-    docker = {
-      source  = "kreuzwerker/docker"
-      version = "~> 3.0"
-    }
-  }
-}
-
-provider "docker" {
-  host = "ssh://pi@<ip-du-pi>:22"
-}
-```
-
-Puis :
 
 ```bash
 cd OpenTofu
@@ -78,160 +67,51 @@ tofu plan
 tofu apply
 ```
 
+Détails dans [`OpenTofu/readme.md`](OpenTofu/readme.md).
+
 ### 3. Accéder aux services
 
 | Service | URL |
 |---------|-----|
 | Portainer | `https://<ip-du-pi>:9443` |
 
+Le certificat est auto-signé : accepte l'avertissement du navigateur. Le compte administrateur doit être créé **dans les 5 minutes** après le démarrage ; au-delà, relance le conteneur avec `docker restart portainer`.
+
+## Exécution à distance
+
+Pour lancer Ansible et OpenTofu depuis ton poste plutôt que depuis le Pi :
+
+1. Copie ta clé SSH sur le Pi : `ssh-copy-id pi@<ip-du-pi>`
+2. Dans `Ansible/inventory.ini`, utilise :
+   ```ini
+   [pi]
+   raspberrypi ansible_host=<ip-du-pi> ansible_user=pi
+   ```
+3. Dans `OpenTofu/main.tf`, pointe le provider vers le Pi :
+   ```hcl
+   provider "docker" {
+     host = "ssh://pi@<ip-du-pi>:22"
+   }
+   ```
+   La clé doit être chargée dans l'agent (`ssh-add`) et l'utilisateur doit déjà être dans le groupe `docker` (donc lancer Ansible d'abord).
+
 ## Ajouter un service
 
-1. Créer un fichier `OpenTofu/<service>.tf`
-2. Déclarer l'image (`docker_image`) et le conteneur (`docker_container`)
-3. `tofu plan` pour vérifier, puis `tofu apply`
+1. Créer `OpenTofu/<service>.tf` avec une `docker_image` et un `docker_container`
+2. `tofu plan` pour vérifier, puis `tofu apply`
 
-## Workflow
+## Bonnes pratiques
 
-1. Modifier le code (dans `Ansible/` ou `OpenTofu/`)
-2. Ouvrir une Pull Request → la CI lance le lint et `tofu plan`
-3. Relire le plan, merger
-4. Appliquer (`ansible-playbook` ou `tofu apply`)
-
-Le dépôt GitHub reste la **source de vérité** : aucune modification manuelle sur le Pi.
-
-## CI (optionnelle)
-
-- `ansible-lint` sur `Ansible/`
-- `tofu fmt -check` et `tofu validate` sur `OpenTofu/`
-- `tofu plan` (nécessite un accès au Pi depuis le runner, par exemple via Tailscale ou un runner auto-hébergé)
-
-## Notes
-
-- Le fichier d'état OpenTofu (`terraform.tfstate`) et le dossier `.terraform/` ne doivent **pas** être commités : les ajouter au `.gitignore`.
-- Les secrets (mots de passe, tokens) se gèrent avec Ansible Vault ou des variables d'environnement, jamais en clair dans le dépôt.# Home_lab_V2
-
-# Homelab Raspberry Pi — Infrastructure as Code
-
-Configuration complète d'un Raspberry Pi, de l'OS jusqu'aux services, entièrement décrite en code et versionnée sur GitHub.
-
-- **Ansible** : configuration du Linux (le Pi lui-même)
-- **OpenTofu** : lancement et gestion des conteneurs Docker
-
-## Répartition des rôles
-
-| Outil | Rôle | Exemples |
-|-------|------|----------|
-| **Ansible** | Préparer le Pi (la machine) | MAJ système, utilisateur, SSH, installation de Docker, swap/zram, firewall |
-| **OpenTofu** | Déclarer les conteneurs (l'état voulu) | Images, conteneurs, réseaux, volumes via le provider `kreuzwerker/docker` |
-| **Docker** | Faire tourner les services | Portainer, etc. |
-| **GitHub** | Source de vérité | Code + éventuellement CI (lint, `tofu plan`) |
-
-> **Règle simple :** Ansible s'occupe de *la machine*, OpenTofu s'occupe de *ce qui tourne dessus*.
-
-## Arborescence
-
-```
-.
-├── ansible/
-│   ├── inventory.ini          # Adresse du Pi
-│   ├── playbook.yml           # Playbook principal
-│   └── roles/
-│       ├── base/              # MAJ système, paquets, utilisateur
-│       ├── ssh/               # Durcissement SSH
-│       ├── docker/            # Installation de Docker
-│       ├── zram/              # Swap / zram
-│       └── firewall/          # Règles UFW
-├── tofu/
-│   ├── main.tf                # Provider kreuzwerker/docker
-│   ├── networks.tf            # Réseaux Docker
-│   ├── volumes.tf             # Volumes persistants
-│   ├── containers.tf          # Conteneurs (Portainer, etc.)
-│   └── variables.tf
-├── .github/
-│   └── workflows/
-│       └── ci.yml             # Lint + tofu plan
-└── README.md
-```
-
-## Prérequis
-
-- Un Raspberry Pi avec Raspberry Pi OS (64 bits recommandé) et un accès SSH
-- Sur le poste de travail :
-  - [Ansible](https://docs.ansible.com/)
-  - [OpenTofu](https://opentofu.org/)
-  - Une clé SSH autorisée sur le Pi
-
-## Utilisation
-
-### 1. Configurer le Pi avec Ansible
-
-Renseigner l'adresse du Pi dans `ansible/inventory.ini` :
-
-```ini
-[pi]
-raspberrypi.local ansible_user=pi
-```
-
-Lancer le playbook :
-
-```bash
-cd ansible
-ansible-playbook -i inventory.ini playbook.yml
-```
-
-À la fin, le Pi est à jour, sécurisé, et Docker est installé.
-
-### 2. Déployer les conteneurs avec OpenTofu
-
-Le provider Docker se connecte au démon du Pi via SSH :
-
-```hcl
-terraform {
-  required_providers {
-    docker = {
-      source  = "kreuzwerker/docker"
-      version = "~> 3.0"
-    }
-  }
-}
-
-provider "docker" {
-  host = "ssh://pi@raspberrypi.local:22"
-}
-```
-
-Puis :
-
-```bash
-cd tofu
-tofu init
-tofu plan
-tofu apply
-```
-
-### 3. Accéder aux services
-
-| Service | URL |
-|---------|-----|
-| Portainer | `https://raspberrypi.local:9443` |
-
-## Workflow
-
-1. Modifier le code (rôle Ansible ou fichier `.tf`)
-2. Ouvrir une Pull Request → la CI lance le lint et `tofu plan`
-3. Relire le plan, merger
-4. Appliquer (`ansible-playbook` ou `tofu apply`)
-
-Le dépôt GitHub reste la **source de vérité** : aucune modification manuelle sur le Pi.
-
-## CI (optionnelle)
-
-La CI GitHub Actions peut exécuter :
-- `ansible-lint` sur le dossier `ansible/`
-- `tofu fmt -check` et `tofu validate` sur le dossier `tofu/`
-- `tofu plan` (nécessite un accès au Pi depuis le runner, par exemple via un runner auto-hébergé ou Tailscale)
-
-## Notes
-
-- Le fichier d'état OpenTofu (`terraform.tfstate`) ne doit **pas** être commité : l'ajouter au `.gitignore` ou utiliser un backend distant.
-- Les secrets (mots de passe, tokens) se gèrent avec Ansible Vault ou des variables d'environnement, jamais en clair dans le dépôt.
+- Modifier l'infrastructure par le code, pas à la main sur le Pi. Un conteneur créé depuis l'interface Portainer n'est pas connu d'OpenTofu.
+- Ne jamais commiter de mot de passe, même en commentaire dans `inventory.ini`. Utiliser une clé SSH, les options `-k` / `-K` ou Ansible Vault.
+- Ne pas exposer Portainer sur Internet : il monte `docker.sock` et contrôle donc tout l'hôte. Y accéder via le réseau local ou un VPN.
+- Ajouter au `.gitignore` :
+  ```gitignore
+  .terraform/
+  *.tfstate
+  *.tfstate.*
+  *.tfplan
+  *.tfvars
+  crash.log
+  ```
+  Le fichier `.terraform.lock.hcl` **doit** être commité : il fige la version du provider.
