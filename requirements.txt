@@ -1,2 +1,0 @@
-htop podman git ansible
-
